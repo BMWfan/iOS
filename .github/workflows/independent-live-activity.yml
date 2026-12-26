@@ -1,0 +1,42 @@
+name: Independent Live Activity qualification
+on:
+  push:
+    branches:
+      - test/live-activity-6275
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      BUNDLE_PATH: vendor/bundle
+      FASTLANE_SKIP_UPDATE_CHECK: "true"
+      HOMEBREW_NO_INSTALL_CLEANUP: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify toolchain and source
+        run: |
+          test -d "$DEVELOPER_DIR"
+          xcodebuild -version
+          xcrun simctl list devices available
+          git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj
+      - uses: ./.github/actions/prepare-xcode-tests
+        with:
+          developer-dir: ${{ env.DEVELOPER_DIR }}
+          scheme: Tests-Unit
+          simulators: iOS|iPhone 17|27.0
+      - run: bundle exec fastlane test
+      - name: Measure coverage with upstream tools
+        run: |
+          python3 Tools/xccov_to_lcov.py fastlane/test_output/Tests-Unit.xcresult --lcov fastlane/test_output/coverage.lcov --summary "$GITHUB_STEP_SUMMARY"
+          python3 Tools/diff_coverage.py fastlane/test_output/coverage.lcov --base f160c758cce93fa87531b91cfa7e65fd8a524032 --threshold 90 --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: qualification-coverage
+          path: fastlane/test_output/coverage.lcov
