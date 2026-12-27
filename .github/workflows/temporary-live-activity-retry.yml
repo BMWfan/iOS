@@ -20,8 +20,8 @@ jobs:
       github.repository == 'BMWfan/iOS' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.id == 52123663682 &&
-         github.event.workflow_run.head_sha == '895c1b05ab3c856c76ad3d3c7f5fe874b9b9ceb4' &&
+        (github.event.workflow_run.id == 52148365192 &&
+         github.event.workflow_run.head_sha == '59f013aaa698ecdd0f9cc700ba11224209f6a75a' &&
          (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -37,7 +37,7 @@ jobs:
           import json, math, os, re, time, urllib.request
           deadline = dt.datetime.fromisoformat("2026-12-28T02:52:19+00:00")
           root = "https://api.github.com/repos/BMWfan/iOS"
-          run_path = "/actions/runs/52123663682"
+          run_path = "/actions/runs/52148365192"
           def now():
               return dt.datetime.now(dt.timezone.utc)
           def stop(message):
@@ -54,11 +54,11 @@ jobs:
               if now() >= deadline:
                   stop("Retry window closed.")
               run = api(run_path)
-              if run["head_sha"] != "895c1b05ab3c856c76ad3d3c7f5fe874b9b9ceb4":
+              if run["head_sha"] != "59f013aaa698ecdd0f9cc700ba11224209f6a75a":
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
-              if run["run_attempt"] >= 40:
+              if run["run_attempt"] >= 31:
                   stop("Retry limit reached.")
               jobs = api(run_path + "/jobs?filter=latest")["jobs"]
               if len(jobs) != 1:
