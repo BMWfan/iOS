@@ -1,7 +1,12 @@
 name: Temporary Live Activity runner retry
 on:
+  workflow_run:
+    workflows: ["Independent Live Activity qualification"]
+    branches: [test/live-activity-6275]
+    types: [completed]
+  workflow_dispatch:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
 permissions:
   actions: write
   checks: read
@@ -11,24 +16,33 @@ concurrency:
   cancel-in-progress: false
 jobs:
   retry:
-    if: github.repository == 'BMWfan/iOS'
+    if: >-
+      github.repository == 'BMWfan/iOS' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.id == 52017198431 &&
+         github.event.workflow_run.head_sha == 'dc25fb0fe07b85d69cf7bc5b655eacb3cbc100f1' &&
+         (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 20
     steps:
       - name: Retry confirmed runner infrastructure failures only
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
           python3 - <<'PY'
           import datetime as dt
-          import json, os, re, urllib.request
-          now = dt.datetime.now(dt.timezone.utc)
+          import json, math, os, re, time, urllib.request
           deadline = dt.datetime.fromisoformat("2026-12-28T02:52:19+00:00")
-          if now >= deadline:
-              print("Retry window closed.")
-              raise SystemExit(0)
           root = "https://api.github.com/repos/BMWfan/iOS"
+          run_path = "/actions/runs/52017198431"
+          def now():
+              return dt.datetime.now(dt.timezone.utc)
+          def stop(message):
+              print(message)
+              raise SystemExit(0)
           def api(path, method="GET"):
               req = urllib.request.Request(root + path, method=method,
                   headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
@@ -36,39 +50,53 @@ jobs:
                            "X-GitHub-Api-Version": "2022-11-28"})
               with urllib.request.urlopen(req, timeout=20) as response:
                   return json.load(response) if method == "GET" else response.status
-          run = api("/actions/runs/52017198431")
-          if run["head_sha"] != "dc25fb0fe07b85d69cf7bc5b655eacb3cbc100f1":
-              raise SystemExit("Unexpected revision")
-          if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
-              raise SystemExit(0)
-          if run["run_attempt"] >= 49:
-              raise SystemExit(0)
+          def eligible():
+              if now() >= deadline:
+                  stop("Retry window closed.")
+              run = api(run_path)
+              if run["head_sha"] != "dc25fb0fe07b85d69cf7bc5b655eacb3cbc100f1":
+                  raise SystemExit("Unexpected revision")
+              if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
+                  stop("No failed completed run.")
+              if run["run_attempt"] >= 49:
+                  stop("Retry limit reached.")
+              jobs = api(run_path + "/jobs?filter=latest")["jobs"]
+              if len(jobs) != 1:
+                  raise SystemExit("Unexpected job count")
+              job = jobs[0]
+              if job["name"] != "test" or job["conclusion"] not in ("cancelled", "failure"):
+                  stop("No failed test job.")
+              steps = job.get("steps") or []
+              preparation_started = any(s.get("started_at") for s in steps if s.get("name") != "Set up job")
+              test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run bundle exec fastlane test", "Measure coverage with upstream tools"))
+              if test_started or any(s.get("conclusion") == "failure" for s in steps):
+                  stop("Test execution or a step failure observed; no retry")
+              url = job.get("check_run_url", "")
+              match = re.fullmatch(re.escape(root) + r"/check-runs/(\d+)", url)
+              if not match:
+                  stop("No check run evidence")
+              check = api("/check-runs/" + match.group(1))
+              annotations = api("/check-runs/" + match.group(1) + "/annotations")
+              evidence = json.dumps([check.get("output"), annotations]).lower()
+              allocation_failure = "job was not acquired by runner" in evidence and not preparation_started
+              connection_failure = "the hosted runner lost communication with the server" in evidence
+              if not (allocation_failure or connection_failure):
+                  stop("No confirmed infrastructure error; no retry")
+              return run, job
+          run, job = eligible()
           last = dt.datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00"))
-          if (now - last).total_seconds() < 17 * 60:
-              raise SystemExit(0)
-          jobs = api("/actions/runs/52017198431/jobs?filter=latest")["jobs"]
-          if len(jobs) != 1:
-              raise SystemExit("Unexpected job count")
-          job = jobs[0]
-          if job["name"] != "test" or job["conclusion"] not in ("cancelled", "failure"):
-              raise SystemExit(0)
-          steps = job.get("steps") or []
-          preparation_started = any(s.get("started_at") for s in steps if s.get("name") != "Set up job")
-          test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run bundle exec fastlane test", "Measure coverage with upstream tools"))
-          if test_started or any(s.get("conclusion") == "failure" for s in steps):
-              raise SystemExit("Test execution or a step failure observed; no retry")
-          url = job.get("check_run_url", "")
-          match = re.fullmatch(re.escape(root) + r"/check-runs/(\d+)", url)
-          if not match:
-              raise SystemExit("No check run evidence")
-          check = api("/check-runs/" + match.group(1))
-          annotations = api("/check-runs/" + match.group(1) + "/annotations")
-          evidence = json.dumps([check.get("output"), annotations]).lower()
-          allocation_failure = "job was not acquired by runner" in evidence and not preparation_started
-          connection_failure = "the hosted runner lost communication with the server" in evidence
-          if not (allocation_failure or connection_failure):
-              raise SystemExit("No confirmed infrastructure error; no retry")
-          if dt.datetime.now(dt.timezone.utc) >= deadline:
-              raise SystemExit(0)
+          delay = max(0, math.ceil((last + dt.timedelta(minutes=17) - now()).total_seconds()))
+          if delay:
+              if os.environ.get("EVENT_NAME") != "workflow_run":
+                  stop("Minimum retry spacing not reached.")
+              if delay > 17 * 60 or now() + dt.timedelta(seconds=delay) >= deadline:
+                  stop("Retry would exceed window or reasonable waiting time.")
+              print(f"Confirmed infrastructure error; waiting {delay}s for retry spacing.", flush=True)
+              time.sleep(delay)
+              current_run, current_job = eligible()
+              if current_run["run_attempt"] != run["run_attempt"] or current_job["id"] != job["id"]:
+                  stop("Another attempt has already superseded this one.")
+          if now() >= deadline or (now() - last).total_seconds() < 17 * 60:
+              stop("Retry time guard not satisfied.")
           print("Retry response:", api("/actions/jobs/" + str(job["id"]) + "/rerun", "POST"))
           PY
