@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Retry confirmed runner allocation failures only
+      - name: Retry confirmed runner infrastructure failures only
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -52,8 +52,11 @@ jobs:
           job = jobs[0]
           if job["name"] != "test" or job["conclusion"] not in ("cancelled", "failure"):
               raise SystemExit(0)
-          if any(s.get("started_at") for s in (job.get("steps") or []) if s.get("name") != "Set up job"):
-              raise SystemExit("Test execution began; no retry")
+          steps = job.get("steps") or []
+          preparation_started = any(s.get("started_at") for s in steps if s.get("name") != "Set up job")
+          test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run bundle exec fastlane test", "Measure coverage with upstream tools"))
+          if test_started or any(s.get("conclusion") == "failure" for s in steps):
+              raise SystemExit("Test execution or a step failure observed; no retry")
           url = job.get("check_run_url", "")
           match = re.fullmatch(re.escape(root) + r"/check-runs/(\d+)", url)
           if not match:
@@ -61,8 +64,10 @@ jobs:
           check = api("/check-runs/" + match.group(1))
           annotations = api("/check-runs/" + match.group(1) + "/annotations")
           evidence = json.dumps([check.get("output"), annotations]).lower()
-          if "job was not acquired by runner" not in evidence:
-              raise SystemExit("No confirmed allocation error; no retry")
+          allocation_failure = "job was not acquired by runner" in evidence and not preparation_started
+          connection_failure = "the hosted runner lost communication with the server" in evidence
+          if not (allocation_failure or connection_failure):
+              raise SystemExit("No confirmed infrastructure error; no retry")
           if dt.datetime.now(dt.timezone.utc) >= deadline:
               raise SystemExit(0)
           print("Retry response:", api("/actions/jobs/" + str(job["id"]) + "/rerun", "POST"))
