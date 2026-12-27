@@ -8,10 +8,11 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       BUNDLE_PATH: vendor/bundle
+      BUNDLE_FROZEN: "true"
       FASTLANE_SKIP_UPDATE_CHECK: "true"
       HOMEBREW_NO_INSTALL_CLEANUP: "true"
     steps:
@@ -24,13 +25,71 @@ jobs:
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
           xcrun simctl list devices available
-          git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj
-      - uses: ./.github/actions/prepare-xcode-tests
+          git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj BuildTools Gemfile Gemfile.lock .ruby-version Package.resolved
+      # Keep the upstream preparation commands, but do not download the multi-GB
+      # unrelated DerivedData fallback that timed out on the preceding attempt.
+      - name: Remove unusable simulator runtimes
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          xcrun simctl runtime list
+          for id in $(xcrun simctl runtime list | grep '(Unusable' | grep -oE '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}'); do
+            xcrun simctl runtime delete "$id" || echo "::warning::Could not delete simulator runtime $id"
+          done
+          xcrun simctl runtime list
+      - name: Compute cache keys
+        id: keys
+        shell: bash
+        env:
+          GEMS_HASH: ${{ hashFiles('.ruby-version', 'Gemfile.lock') }}
+          BUILD_TOOLS_HASH: ${{ hashFiles('BuildTools/Package.swift', 'BuildTools/Package.resolved') }}
+        run: |
+          {
+            echo "gems=$RUNNER_OS-gems-$ImageVersion-$DEVELOPER_DIR-$GEMS_HASH"
+            echo "build-tools=$RUNNER_OS-buildtools-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
+          } >> "$GITHUB_OUTPUT"
+      - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
+        timeout-minutes: 5
         with:
-          developer-dir: ${{ env.DEVELOPER_DIR }}
-          scheme: Tests-Unit
-          simulators: iOS|iPhone 17|27.0
-      - run: bundle exec fastlane test
+          ruby-version: .ruby-version
+      - name: Boot simulators
+        shell: bash
+        timeout-minutes: 5
+        run: Tools/BootSimulator.sh iOS "iPhone 17" 27.0
+      - name: Restore exact gem cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: cache_gems
+        with:
+          path: vendor/bundle
+          key: ${{ steps.keys.outputs.gems }}
+      - name: Install pinned Ruby dependencies
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          bundle check || bundle install --jobs 4 --retry 3
+          bundle check
+      - name: Save gems immediately after installation
+        if: steps.cache_gems.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: vendor/bundle
+          key: ${{ steps.keys.outputs.gems }}
+      - name: Cache build tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            BuildTools/.build
+            .build/swiftpm-cache
+          key: ${{ steps.keys.outputs.build-tools }}
+      - name: Resolve Swift packages
+        shell: bash
+        timeout-minutes: 25
+        run: xcodebuild -resolvePackageDependencies -project HomeAssistant.xcodeproj -scheme Tests-Unit
+      - name: Run bundle exec fastlane test
+        timeout-minutes: 75
+        run: bundle exec fastlane test
       - name: Measure coverage with upstream tools
         run: |
           python3 Tools/xccov_to_lcov.py fastlane/test_output/Tests-Unit.xcresult --lcov fastlane/test_output/coverage.lcov --summary "$GITHUB_STEP_SUMMARY"
