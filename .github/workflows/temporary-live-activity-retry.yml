@@ -1,0 +1,69 @@
+name: Temporary Live Activity runner retry
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+permissions:
+  actions: write
+  checks: read
+  contents: read
+concurrency:
+  group: live-activity-runner-retry
+  cancel-in-progress: false
+jobs:
+  retry:
+    if: github.repository == 'BMWfan/iOS'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Retry confirmed runner allocation failures only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json, os, re, urllib.request
+          now = dt.datetime.now(dt.timezone.utc)
+          deadline = dt.datetime.fromisoformat("2026-12-28T02:52:19+00:00")
+          if now >= deadline:
+              print("Retry window closed.")
+              raise SystemExit(0)
+          root = "https://api.github.com/repos/BMWfan/iOS"
+          def api(path, method="GET"):
+              req = urllib.request.Request(root + path, method=method,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"})
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response) if method == "GET" else response.status
+          run = api("/actions/runs/52017198431")
+          if run["head_sha"] != "dc25fb0fe07b85d69cf7bc5b655eacb3cbc100f1":
+              raise SystemExit("Unexpected revision")
+          if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
+              raise SystemExit(0)
+          if run["run_attempt"] >= 49:
+              raise SystemExit(0)
+          last = dt.datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00"))
+          if (now - last).total_seconds() < 17 * 60:
+              raise SystemExit(0)
+          jobs = api("/actions/runs/52017198431/jobs?filter=latest")["jobs"]
+          if len(jobs) != 1:
+              raise SystemExit("Unexpected job count")
+          job = jobs[0]
+          if job["name"] != "test" or job["conclusion"] not in ("cancelled", "failure"):
+              raise SystemExit(0)
+          if any(s.get("started_at") for s in (job.get("steps") or []) if s.get("name") != "Set up job"):
+              raise SystemExit("Test execution began; no retry")
+          url = job.get("check_run_url", "")
+          match = re.fullmatch(re.escape(root) + r"/check-runs/(\d+)", url)
+          if not match:
+              raise SystemExit("No check run evidence")
+          check = api("/check-runs/" + match.group(1))
+          annotations = api("/check-runs/" + match.group(1) + "/annotations")
+          evidence = json.dumps([check.get("output"), annotations]).lower()
+          if "job was not acquired by runner" not in evidence:
+              raise SystemExit("No confirmed allocation error; no retry")
+          if dt.datetime.now(dt.timezone.utc) >= deadline:
+              raise SystemExit(0)
+          print("Retry response:", api("/actions/jobs/" + str(job["id"]) + "/rerun", "POST"))
+          PY
