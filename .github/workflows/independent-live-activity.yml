@@ -8,7 +8,7 @@ permissions:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       BUNDLE_PATH: vendor/bundle
@@ -42,11 +42,11 @@ jobs:
         shell: bash
         env:
           GEMS_HASH: ${{ hashFiles('.ruby-version', 'Gemfile.lock') }}
-          BUILD_TOOLS_HASH: ${{ hashFiles('BuildTools/Package.swift', 'BuildTools/Package.resolved') }}
+          BUILD_TOOLS_HASH: ${{ hashFiles('BuildTools/Package.swift', 'BuildTools/Package.resolved', 'Tools/build_tool') }}
         run: |
           {
             echo "gems=$RUNNER_OS-gems-$ImageVersion-$DEVELOPER_DIR-$GEMS_HASH"
-            echo "build-tools=$RUNNER_OS-buildtools-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
+            echo "build-tools=$RUNNER_OS-$RUNNER_ARCH-buildtools-v2-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
           } >> "$GITHUB_OUTPUT"
       - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
         timeout-minutes: 5
@@ -76,8 +76,37 @@ jobs:
         with:
           path: vendor/bundle
           key: ${{ steps.keys.outputs.gems }}
-      - name: Cache build tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: Restore exact build tools cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: cache_build_tools
+        timeout-minutes: 8
+        with:
+          path: |
+            BuildTools/.build
+            .build/swiftpm-cache
+          key: ${{ steps.keys.outputs.build-tools }}
+      - name: Resolve BuildTools dependencies with diagnostics
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          swift --version
+          export CLANG_MODULE_CACHE_PATH="$GITHUB_WORKSPACE/.build/module-cache"
+          env -u SDKROOT swift package --verbose --disable-sandbox \
+            --package-path "$GITHUB_WORKSPACE/BuildTools" \
+            --cache-path "$GITHUB_WORKSPACE/.build/swiftpm-cache" \
+            --scratch-path "$GITHUB_WORKSPACE/BuildTools/.build" resolve
+      - name: Pre-run original SwiftGen code generation
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          echo "Starting original Codegen build phase: $(date -u)"
+          env -u SDKROOT "$GITHUB_WORKSPACE/Tools/build_tool" swiftgen
+          echo "SwiftGen completed: $(date -u)"
+      - name: Save build tools immediately after SwiftGen
+        if: steps.cache_build_tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 8
+        continue-on-error: true
         with:
           path: |
             BuildTools/.build
