@@ -91,7 +91,7 @@ jobs:
   test:
     needs: prepare-swiftformat
     runs-on: xcode-27
-    timeout-minutes: 165
+    timeout-minutes: 180
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       BUNDLE_PATH: vendor/bundle
@@ -126,16 +126,14 @@ jobs:
             xcrun simctl runtime delete "$id" || echo "::warning::Could not delete simulator runtime $id"
           done
           xcrun simctl runtime list
-      - name: Compute cache keys
+      - name: Compute gem cache key
         id: keys
         shell: bash
         env:
           GEMS_HASH: ${{ hashFiles('.ruby-version', 'Gemfile.lock') }}
-          BUILD_TOOLS_HASH: ${{ hashFiles('BuildTools/Package.swift', 'BuildTools/Package.resolved', 'Tools/build_tool') }}
         run: |
           {
             echo "gems=$RUNNER_OS-gems-$ImageVersion-$DEVELOPER_DIR-$GEMS_HASH"
-            echo "build-tools=$RUNNER_OS-$RUNNER_ARCH-buildtools-v3-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
           } >> "$GITHUB_OUTPUT"
       - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
         timeout-minutes: 5
@@ -165,15 +163,6 @@ jobs:
         with:
           path: vendor/bundle
           key: ${{ steps.keys.outputs.gems }}
-      - name: Restore exact build tools cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        id: cache_build_tools
-        timeout-minutes: 8
-        with:
-          path: |
-            BuildTools/.build
-            .build/swiftpm-cache
-          key: ${{ steps.keys.outputs.build-tools }}
       - name: Seed verified SwiftFormat directly into SwiftPM repositories
         shell: bash
         timeout-minutes: 8
@@ -229,20 +218,77 @@ jobs:
           echo "Starting original Codegen build phase: $(date -u)"
           env -u SDKROOT "$GITHUB_WORKSPACE/Tools/build_tool" swiftgen
           echo "SwiftGen completed: $(date -u)"
-      - name: Save build tools immediately after SwiftGen
-        if: steps.cache_build_tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        timeout-minutes: 8
-        continue-on-error: true
-        with:
-          path: |
-            BuildTools/.build
-            .build/swiftpm-cache
-          key: ${{ steps.keys.outputs.build-tools }}
-      - name: Resolve Swift packages
+      # Do not compress the multi-GB BuildTools tree on this runner. The previous
+      # attempt left a zstd process behind after its cache-save timeout.
+      - name: Resolve Swift packages with bounded process diagnostics
         shell: bash
-        timeout-minutes: 25
-        run: xcodebuild -resolvePackageDependencies -project HomeAssistant.xcodeproj -scheme Tests-Unit
+        timeout-minutes: 45
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          python3 -u - <<'PY'
+          import datetime
+          import os
+          import re
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          # Keep the original project and scheme; verbosity does not change resolution.
+          cmd = ["xcodebuild", "-verbose", "-resolvePackageDependencies",
+                 "-project", "HomeAssistant.xcodeproj", "-scheme", "Tests-Unit"]
+          print("Starting:", " ".join(cmd), flush=True)
+          proc = subprocess.Popen(cmd, start_new_session=True)
+          end = time.monotonic() + 42 * 60
+
+          def terminate_group():
+              try:
+                  os.killpg(proc.pid, signal.SIGTERM)
+              except ProcessLookupError:
+                  return
+              try:
+                  proc.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              # Also stop descendants that survived the first signal.
+              try:
+                  os.killpg(proc.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              proc.wait(timeout=10)
+
+          def interrupted(signum, frame):
+              raise SystemExit(128 + signum)
+
+          signal.signal(signal.SIGTERM, interrupted)
+          signal.signal(signal.SIGINT, interrupted)
+          try:
+              while True:
+                  remaining = end - time.monotonic()
+                  if remaining <= 0:
+                      print("::error::Xcode package resolution exceeded 42 minutes", flush=True)
+                      sys.exit(124)
+                  try:
+                      rc = proc.wait(timeout=min(60, remaining))
+                      print(f"Xcode package resolution exited with {rc}", flush=True)
+                      sys.exit(rc if rc >= 0 else 128 - rc)
+                  except subprocess.TimeoutExpired:
+                      print(datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            "Xcode package resolution is still running", flush=True)
+                      try:
+                          ps = subprocess.run(
+                              ["ps", "-axo", "pid,ppid,%cpu,%mem,etime,comm"],
+                              text=True, capture_output=True, timeout=15, check=True)
+                          lines = ps.stdout.splitlines()
+                          for line in lines:
+                              if re.search(r"xcodebuild|swift|git|zstd|xcbuild|DTServiceHub", line, re.I):
+                                  print(line, flush=True)
+                      except (OSError, subprocess.SubprocessError) as exc:
+                          print(f"Process sample unavailable: {exc}", flush=True)
+          finally:
+              if proc.poll() != 0:
+                  terminate_group()
+          PY
       - name: Run bundle exec fastlane test
         timeout-minutes: 75
         run: bundle exec fastlane test
