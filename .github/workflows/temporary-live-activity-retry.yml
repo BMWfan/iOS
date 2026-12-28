@@ -20,8 +20,8 @@ jobs:
       github.repository == 'BMWfan/iOS' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.id == 52361786622 &&
-         github.event.workflow_run.head_sha == '8f837d936d627357ee4bc94de5960c4a603c4205' &&
+        (github.event.workflow_run.id == 52408934933 &&
+         github.event.workflow_run.head_sha == '05d6b0b7ff5de86da3a8201097694a8f42cbd883' &&
          (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -37,7 +37,7 @@ jobs:
           import json, math, os, re, time, urllib.request
           deadline = dt.datetime.fromisoformat("2026-12-29T09:40:57+00:00")
           root = "https://api.github.com/repos/BMWfan/iOS"
-          run_path = "/actions/runs/52361786622"
+          run_path = "/actions/runs/52408934933"
           def now():
               return dt.datetime.now(dt.timezone.utc)
           def stop(message):
@@ -54,11 +54,11 @@ jobs:
               if now() >= deadline:
                   stop("Retry window closed.")
               run = api(run_path)
-              if run["head_sha"] != "8f837d936d627357ee4bc94de5960c4a603c4205":
+              if run["head_sha"] != "05d6b0b7ff5de86da3a8201097694a8f42cbd883":
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
-              if run["run_attempt"] >= 43:
+              if run["run_attempt"] >= 31:
                   stop("Retry limit reached.")
               jobs = api(run_path + "/jobs?filter=latest&per_page=100")["jobs"]
               if not jobs or len(jobs) > 2 or any(j["name"] not in ("test", "prepare-swiftformat") for j in jobs):
@@ -88,11 +88,11 @@ jobs:
               connection_failure = "the hosted runner lost communication with the server" in evidence
               if not (allocation_failure or connection_failure):
                   stop("No confirmed infrastructure error; no retry")
-              # Retain the successful, pinned source bundle from this run. Never rerun Linux preparation.
+              # Retain the successful, pinned prepared repository from this run. Never rerun Linux preparation.
               artifacts = api(run_path + "/artifacts?per_page=100")["artifacts"]
-              expected = [a for a in artifacts if a.get("id") == 18077113873 and
-                          a.get("name") == "swiftformat-source-402367fbe91d6a453bc608bfc0d93b14a301a519" and
-                          a.get("digest") == "sha256:22c6abe0c5d466988909c82dff70c0486cc68f1ebc48b0a2e2d4e33f9b574490" and
+              expected = [a for a in artifacts if a.get("id") == 18095504654 and
+                          a.get("name") == "swiftformat-repository-402367fbe91d6a453bc608bfc0d93b14a301a519" and
+                          a.get("digest") == "sha256:66a4c1dd457592d9adbe83625c25bd129467033e782aa350188a83861baa2fd3" and
                           a.get("expired") is False]
               if len(expected) != 1:
                   stop("Verified SwiftFormat artifact unavailable")
