@@ -20,8 +20,8 @@ jobs:
       github.repository == 'BMWfan/iOS' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.id == 52148365192 &&
-         github.event.workflow_run.head_sha == '59f013aaa698ecdd0f9cc700ba11224209f6a75a' &&
+        (github.event.workflow_run.id == 52250831682 &&
+         github.event.workflow_run.head_sha == 'f19494faa789810379728e6819ea76341dd0c320' &&
          (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -35,9 +35,9 @@ jobs:
           python3 - <<'PY'
           import datetime as dt
           import json, math, os, re, time, urllib.request
-          deadline = dt.datetime.fromisoformat("2026-12-28T02:52:19+00:00")
+          deadline = dt.datetime.fromisoformat("2026-12-29T09:40:57+00:00")
           root = "https://api.github.com/repos/BMWfan/iOS"
-          run_path = "/actions/runs/52148365192"
+          run_path = "/actions/runs/52250831682"
           def now():
               return dt.datetime.now(dt.timezone.utc)
           def stop(message):
@@ -54,18 +54,24 @@ jobs:
               if now() >= deadline:
                   stop("Retry window closed.")
               run = api(run_path)
-              if run["head_sha"] != "59f013aaa698ecdd0f9cc700ba11224209f6a75a":
+              if run["head_sha"] != "f19494faa789810379728e6819ea76341dd0c320":
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
-              if run["run_attempt"] >= 31:
+              if run["run_attempt"] >= 50:
                   stop("Retry limit reached.")
-              jobs = api(run_path + "/jobs?filter=latest")["jobs"]
-              if len(jobs) != 1:
-                  raise SystemExit("Unexpected job count")
-              job = jobs[0]
-              if job["name"] != "test" or job["conclusion"] not in ("cancelled", "failure"):
-                  stop("No failed test job.")
+              jobs = api(run_path + "/jobs?filter=latest&per_page=100")["jobs"]
+              if not jobs or len(jobs) > 2 or any(j["name"] not in ("test", "prepare-swiftformat") for j in jobs):
+                  stop("Unexpected job set")
+              tests = [j for j in jobs if j["name"] == "test"]
+              prep = [j for j in jobs if j["name"] == "prepare-swiftformat"]
+              if len(tests) != 1 or len(prep) > 1:
+                  stop("Unexpected test/preparation job count")
+              if prep and (prep[0]["status"] != "completed" or prep[0]["conclusion"] != "success"):
+                  stop("SwiftFormat preparation did not succeed")
+              job = tests[0]
+              if job["status"] != "completed" or job["conclusion"] not in ("cancelled", "failure"):
+                  stop("No failed completed macOS test job.")
               steps = job.get("steps") or []
               preparation_started = any(s.get("started_at") for s in steps if s.get("name") != "Set up job" and s.get("conclusion") != "skipped")
               test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run bundle exec fastlane test", "Measure coverage with upstream tools") and s.get("conclusion") != "skipped")
@@ -82,9 +88,20 @@ jobs:
               connection_failure = "the hosted runner lost communication with the server" in evidence
               if not (allocation_failure or connection_failure):
                   stop("No confirmed infrastructure error; no retry")
+              # Retain the successful, pinned source bundle from this run. Never rerun Linux preparation.
+              artifacts = api(run_path + "/artifacts?per_page=100")["artifacts"]
+              expected = [a for a in artifacts if a.get("id") == 18030274085 and
+                          a.get("name") == "swiftformat-source-402367fbe91d6a453bc608bfc0d93b14a301a519" and
+                          a.get("digest") == "sha256:22c6abe0c5d466988909c82dff70c0486cc68f1ebc48b0a2e2d4e33f9b574490" and
+                          a.get("expired") is False]
+              if len(expected) != 1:
+                  stop("Verified SwiftFormat artifact unavailable")
               return run, job
           run, job = eligible()
-          last = dt.datetime.fromisoformat(run["run_started_at"].replace("Z", "+00:00"))
+          timestamps = [run["run_started_at"]]
+          if job.get("created_at"):
+              timestamps.append(job["created_at"])
+          last = max(dt.datetime.fromisoformat(t.replace("Z", "+00:00")) for t in timestamps)
           delay = max(0, math.ceil((last + dt.timedelta(minutes=17) - now()).total_seconds()))
           if delay:
               if os.environ.get("EVENT_NAME") != "workflow_run":
@@ -93,9 +110,9 @@ jobs:
                   stop("Retry would exceed window or reasonable waiting time.")
               print(f"Confirmed infrastructure error; waiting {delay}s for retry spacing.", flush=True)
               time.sleep(delay)
-              current_run, current_job = eligible()
-              if current_run["run_attempt"] != run["run_attempt"] or current_job["id"] != job["id"]:
-                  stop("Another attempt has already superseded this one.")
+          current_run, current_job = eligible()
+          if current_run["run_attempt"] != run["run_attempt"] or current_job["id"] != job["id"]:
+              stop("Another attempt has already superseded this one.")
           if now() >= deadline or (now() - last).total_seconds() < 17 * 60:
               stop("Retry time guard not satisfied.")
           print("Retry response:", api("/actions/jobs/" + str(job["id"]) + "/rerun", "POST"))
