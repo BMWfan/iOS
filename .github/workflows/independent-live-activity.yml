@@ -5,10 +5,93 @@ on:
       - test/live-activity-6275
 permissions:
   contents: read
+env:
+  SWIFTFORMAT_URL: https://github.com/nicklockwood/SwiftFormat
+  SWIFTFORMAT_VERSION: "0.53.1"
+  SWIFTFORMAT_REVISION: "402367fbe91d6a453bc608bfc0d93b14a301a519"
 jobs:
+  prepare-swiftformat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify SwiftFormat pin against upstream lockfile
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open("BuildTools/Package.resolved") as f:
+              pins = json.load(f)["pins"]
+          pin = next(p for p in pins if p["identity"] == "swiftformat")
+          assert pin["location"] == os.environ["SWIFTFORMAT_URL"]
+          assert pin["state"]["version"] == os.environ["SWIFTFORMAT_VERSION"]
+          assert pin["state"]["revision"] == os.environ["SWIFTFORMAT_REVISION"]
+          PY
+      - name: Restore exact SwiftFormat source bundle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        id: swiftformat_cache
+        timeout-minutes: 5
+        with:
+          path: ci-cache/swiftformat.bundle
+          key: swiftformat-source-v1-${{ env.SWIFTFORMAT_REVISION }}
+      - name: Fetch and verify pinned SwiftFormat source bundle
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          bundle="$GITHUB_WORKSPACE/ci-cache/swiftformat.bundle"
+          mirror="$RUNNER_TEMP/swiftformat-fetch.git"
+          verify="$RUNNER_TEMP/swiftformat-verify.git"
+          tag="refs/tags/$SWIFTFORMAT_VERSION"
+          mkdir -p "$(dirname "$bundle")"
+          if [ ! -s "$bundle" ]; then
+            for attempt in 1 2 3; do
+              rm -rf "$mirror"
+              git init --bare --template= "$mirror"
+              if timeout 240 git -C "$mirror" -c http.version=HTTP/1.1 \
+                -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=45 \
+                fetch --no-tags "$SWIFTFORMAT_URL" "$tag:$tag"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Failed to fetch pinned SwiftFormat tag"
+                exit 1
+              fi
+              sleep $((attempt * 5))
+            done
+            test "$(git -C "$mirror" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+            git -C "$mirror" bundle create "$bundle" "$tag"
+          fi
+          # Complete ancestry for the exact tag; no shallow snapshot or version substitution.
+          git clone --mirror "$bundle" "$verify"
+          test "$(git -C "$verify" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          git -C "$verify" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
+          git -C "$verify" bundle verify "$bundle"
+          git -C "$verify" fsck --full --no-dangling
+          ls -lh "$bundle"
+      - name: Save verified SwiftFormat bundle
+        if: steps.swiftformat_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ci-cache/swiftformat.bundle
+          key: swiftformat-source-v1-${{ env.SWIFTFORMAT_REVISION }}
+      - name: Publish verified SwiftFormat bundle for macOS job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        timeout-minutes: 5
+        with:
+          name: swiftformat-source-${{ env.SWIFTFORMAT_REVISION }}
+          path: ci-cache/swiftformat.bundle
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: true
   test:
+    needs: prepare-swiftformat
     runs-on: xcode-27
-    timeout-minutes: 150
+    timeout-minutes: 165
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
       BUNDLE_PATH: vendor/bundle
@@ -26,6 +109,28 @@ jobs:
           xcodebuild -version
           xcrun simctl list devices available
           git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj BuildTools Gemfile Gemfile.lock .ruby-version Package.resolved
+      - name: Download verified SwiftFormat source bundle
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        timeout-minutes: 8
+        with:
+          name: swiftformat-source-${{ env.SWIFTFORMAT_REVISION }}
+          path: ${{ runner.temp }}/swiftformat-source
+      - name: Verify and configure local SwiftFormat mirror
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          bundle="$RUNNER_TEMP/swiftformat-source/swiftformat.bundle"
+          mirror="$RUNNER_TEMP/swiftformat-mirror.git"
+          tag="refs/tags/$SWIFTFORMAT_VERSION"
+          git clone --mirror "$bundle" "$mirror"
+          test "$(git -C "$mirror" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          git -C "$mirror" fsck --full --no-dangling
+          git -C "$mirror" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
+          # Rewrite only this dependency's URL on this ephemeral runner. SwiftPM still
+          # uses the original pinned manifest and resolves the original Git revision.
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL"
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL.git"
+          git ls-remote --exit-code "$SWIFTFORMAT_URL" "$tag"
       # Keep the upstream preparation commands, but do not download the multi-GB
       # unrelated DerivedData fallback that timed out on the preceding attempt.
       - name: Remove unusable simulator runtimes
