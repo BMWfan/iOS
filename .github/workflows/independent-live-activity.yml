@@ -12,7 +12,9 @@ env:
 jobs:
   prepare-swiftformat:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
+    outputs:
+      repo_sha256: ${{ steps.repository_archive.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -64,7 +66,7 @@ jobs:
             git -C "$mirror" bundle create "$bundle" "$tag"
           fi
           # Complete ancestry for the exact tag; no shallow snapshot or version substitution.
-          git clone --mirror "$bundle" "$verify"
+          git clone --mirror --template= "$bundle" "$verify"
           test "$(git -C "$verify" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
           git -C "$verify" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
           git -C "$verify" bundle verify "$bundle"
@@ -78,12 +80,33 @@ jobs:
         with:
           path: ci-cache/swiftformat.bundle
           key: swiftformat-source-v1-${{ env.SWIFTFORMAT_REVISION }}
-      - name: Publish verified SwiftFormat bundle for macOS job
+      - name: Archive the already verified bare repository on Linux
+        id: repository_archive
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          verify="$RUNNER_TEMP/swiftformat-verify.git"
+          archive="$GITHUB_WORKSPACE/ci-cache/swiftformat-repository.tar"
+          tag="refs/tags/$SWIFTFORMAT_VERSION"
+          test "$(git -C "$verify" rev-parse --is-bare-repository)" = true
+          test "$(git -C "$verify" rev-parse --is-shallow-repository)" = false
+          test "$(git -C "$verify" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          test ! -e "$verify/objects/info/alternates"
+          test -z "$(find "$verify" -type l -print -quit)"
+          git -C "$verify" config remote.origin.url "$SWIFTFORMAT_URL"
+          # The pack is already compressed by Git; do not compress or repack on macOS.
+          tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -cf "$archive" -C "$verify" .
+          sha="$(sha256sum "$archive" | awk '{print $1}')"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "Verified repository archive SHA-256: $sha"
+          ls -lh "$archive"
+      - name: Publish prepared SwiftFormat repository for macOS job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         timeout-minutes: 5
         with:
-          name: swiftformat-source-${{ env.SWIFTFORMAT_REVISION }}
-          path: ci-cache/swiftformat.bundle
+          name: swiftformat-repository-${{ env.SWIFTFORMAT_REVISION }}
+          path: ci-cache/swiftformat-repository.tar
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -109,12 +132,53 @@ jobs:
           xcodebuild -version
           xcrun simctl list devices available
           git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj BuildTools Gemfile Gemfile.lock .ruby-version Package.resolved
-      - name: Download verified SwiftFormat source bundle
+      - name: Download prepared SwiftFormat repository
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
-        timeout-minutes: 8
+        timeout-minutes: 12
         with:
-          name: swiftformat-source-${{ env.SWIFTFORMAT_REVISION }}
+          name: swiftformat-repository-${{ env.SWIFTFORMAT_REVISION }}
           path: ${{ runner.temp }}/swiftformat-source
+      - name: Extract prepared SwiftFormat repository into SwiftPM
+        shell: bash
+        timeout-minutes: 12
+        env:
+          EXPECTED_SWIFTFORMAT_SHA256: ${{ needs.prepare-swiftformat.outputs.repo_sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/swiftformat-source/swiftformat-repository.tar"
+          mirror="$RUNNER_TEMP/swiftformat-mirror.git"
+          tag="refs/tags/$SWIFTFORMAT_VERSION"
+          cache="$GITHUB_WORKSPACE/.build/swiftpm-cache/repositories/SwiftFormat-92afd852"
+          scratch="$GITHUB_WORKSPACE/BuildTools/.build/repositories/SwiftFormat-92afd852"
+          [[ "$EXPECTED_SWIFTFORMAT_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "Checking repository archive SHA-256: $(date -u)"
+          actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
+          test "$actual" = "$EXPECTED_SWIFTFORMAT_SHA256"
+          echo "Verified byte-for-byte match with Linux fsck-checked repository"
+          test ! -e "$cache"
+          mkdir -p "$cache" "$(dirname "$scratch")"
+          echo "Extracting repository directly into SwiftPM cache: $(date -u)"
+          tar -xf "$archive" -C "$cache"
+          test "$(git -C "$cache" rev-parse --is-bare-repository)" = true
+          test "$(git -C "$cache" rev-parse --is-shallow-repository)" = false
+          test "$(git -C "$cache" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          git -C "$cache" cat-file -e "$SWIFTFORMAT_REVISION^{commit}"
+          test "$(git -C "$cache" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
+          test ! -e "$cache/objects/info/alternates"
+          echo "Creating local hardlink copies, not importing a Git bundle: $(date -u)"
+          git clone --mirror --local "$cache" "$mirror"
+          test ! -e "$scratch"
+          git clone --mirror --local "$cache" "$scratch"
+          for repo in "$mirror" "$scratch"; do
+            test "$(git -C "$repo" rev-parse --is-bare-repository)" = true
+            test "$(git -C "$repo" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          done
+          git -C "$scratch" config remote.origin.url "$SWIFTFORMAT_URL"
+          test "$(git -C "$scratch" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL"
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL.git"
+          git -C "$scratch" ls-remote --exit-code origin "$tag"
+          git -C "$cache" count-objects -vH
+          echo "SwiftFormat repository ready before simulator boot: $(date -u)"
       # Keep the upstream preparation commands, but do not download the multi-GB
       # unrelated DerivedData fallback that timed out on the preceding attempt.
       - name: Remove unusable simulator runtimes
@@ -139,10 +203,6 @@ jobs:
         timeout-minutes: 5
         with:
           ruby-version: .ruby-version
-      - name: Boot simulators
-        shell: bash
-        timeout-minutes: 5
-        run: Tools/BootSimulator.sh iOS "iPhone 17" 27.0
       - name: Restore exact gem cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: cache_gems
@@ -163,44 +223,6 @@ jobs:
         with:
           path: vendor/bundle
           key: ${{ steps.keys.outputs.gems }}
-      - name: Seed verified SwiftFormat directly into SwiftPM repositories
-        shell: bash
-        timeout-minutes: 8
-        run: |
-          bundle="$RUNNER_TEMP/swiftformat-source/swiftformat.bundle"
-          mirror="$RUNNER_TEMP/swiftformat-mirror.git"
-          tag="refs/tags/$SWIFTFORMAT_VERSION"
-          # Exact repository identifier observed on this Xcode/SwiftPM toolchain.
-          cache="$GITHUB_WORKSPACE/.build/swiftpm-cache/repositories/SwiftFormat-92afd852"
-          scratch="$GITHUB_WORKSPACE/BuildTools/.build/repositories/SwiftFormat-92afd852"
-          mkdir -p "$(dirname "$cache")" "$(dirname "$scratch")"
-          if [ ! -e "$cache" ]; then
-            git clone --mirror "$bundle" "$cache"
-          fi
-          test "$(git -C "$cache" rev-parse --is-bare-repository)" = true
-          test "$(git -C "$cache" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
-          git -C "$cache" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
-          git -C "$cache" fsck --full --no-dangling
-          git -C "$cache" config remote.origin.url "$SWIFTFORMAT_URL"
-          # Use ordinary local Git clones, not file:// clones, so pack objects
-          # are hard-linked within this runner rather than renegotiated/repacked.
-          git clone --mirror --local "$cache" "$mirror"
-          if [ ! -e "$scratch" ]; then
-            git clone --mirror --local "$cache" "$scratch"
-          fi
-          for repo in "$mirror" "$scratch"; do
-            test "$(git -C "$repo" rev-parse --is-bare-repository)" = true
-            test "$(git -C "$repo" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
-          done
-          git -C "$scratch" config remote.origin.url "$SWIFTFORMAT_URL"
-          test "$(git -C "$cache" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
-          test "$(git -C "$scratch" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
-          # If the resolver refreshes the pinned repository, serve it locally.
-          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL"
-          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL.git"
-          git -C "$scratch" ls-remote --exit-code origin "$tag"
-          git -C "$cache" count-objects -vH
-          echo "SwiftFormat seeded in both SwiftPM repository locations"
       - name: Resolve BuildTools dependencies with diagnostics
         shell: bash
         timeout-minutes: 20
@@ -289,6 +311,10 @@ jobs:
               if proc.poll() != 0:
                   terminate_group()
           PY
+      - name: Boot simulators
+        shell: bash
+        timeout-minutes: 5
+        run: Tools/BootSimulator.sh iOS "iPhone 17" 27.0
       - name: Run bundle exec fastlane test
         timeout-minutes: 75
         run: bundle exec fastlane test
