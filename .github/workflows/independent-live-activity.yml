@@ -115,22 +115,6 @@ jobs:
         with:
           name: swiftformat-source-${{ env.SWIFTFORMAT_REVISION }}
           path: ${{ runner.temp }}/swiftformat-source
-      - name: Verify and configure local SwiftFormat mirror
-        shell: bash
-        timeout-minutes: 5
-        run: |
-          bundle="$RUNNER_TEMP/swiftformat-source/swiftformat.bundle"
-          mirror="$RUNNER_TEMP/swiftformat-mirror.git"
-          tag="refs/tags/$SWIFTFORMAT_VERSION"
-          git clone --mirror "$bundle" "$mirror"
-          test "$(git -C "$mirror" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
-          git -C "$mirror" fsck --full --no-dangling
-          git -C "$mirror" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
-          # Rewrite only this dependency's URL on this ephemeral runner. SwiftPM still
-          # uses the original pinned manifest and resolves the original Git revision.
-          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL"
-          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL.git"
-          git ls-remote --exit-code "$SWIFTFORMAT_URL" "$tag"
       # Keep the upstream preparation commands, but do not download the multi-GB
       # unrelated DerivedData fallback that timed out on the preceding attempt.
       - name: Remove unusable simulator runtimes
@@ -151,7 +135,7 @@ jobs:
         run: |
           {
             echo "gems=$RUNNER_OS-gems-$ImageVersion-$DEVELOPER_DIR-$GEMS_HASH"
-            echo "build-tools=$RUNNER_OS-$RUNNER_ARCH-buildtools-v2-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
+            echo "build-tools=$RUNNER_OS-$RUNNER_ARCH-buildtools-v3-$ImageVersion-$DEVELOPER_DIR-$BUILD_TOOLS_HASH"
           } >> "$GITHUB_OUTPUT"
       - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
         timeout-minutes: 5
@@ -190,6 +174,44 @@ jobs:
             BuildTools/.build
             .build/swiftpm-cache
           key: ${{ steps.keys.outputs.build-tools }}
+      - name: Seed verified SwiftFormat directly into SwiftPM repositories
+        shell: bash
+        timeout-minutes: 8
+        run: |
+          bundle="$RUNNER_TEMP/swiftformat-source/swiftformat.bundle"
+          mirror="$RUNNER_TEMP/swiftformat-mirror.git"
+          tag="refs/tags/$SWIFTFORMAT_VERSION"
+          # Exact repository identifier observed on this Xcode/SwiftPM toolchain.
+          cache="$GITHUB_WORKSPACE/.build/swiftpm-cache/repositories/SwiftFormat-92afd852"
+          scratch="$GITHUB_WORKSPACE/BuildTools/.build/repositories/SwiftFormat-92afd852"
+          mkdir -p "$(dirname "$cache")" "$(dirname "$scratch")"
+          if [ ! -e "$cache" ]; then
+            git clone --mirror "$bundle" "$cache"
+          fi
+          test "$(git -C "$cache" rev-parse --is-bare-repository)" = true
+          test "$(git -C "$cache" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          git -C "$cache" update-ref --no-deref HEAD "$SWIFTFORMAT_REVISION"
+          git -C "$cache" fsck --full --no-dangling
+          git -C "$cache" config remote.origin.url "$SWIFTFORMAT_URL"
+          # Use ordinary local Git clones, not file:// clones, so pack objects
+          # are hard-linked within this runner rather than renegotiated/repacked.
+          git clone --mirror --local "$cache" "$mirror"
+          if [ ! -e "$scratch" ]; then
+            git clone --mirror --local "$cache" "$scratch"
+          fi
+          for repo in "$mirror" "$scratch"; do
+            test "$(git -C "$repo" rev-parse --is-bare-repository)" = true
+            test "$(git -C "$repo" rev-parse "$tag^{commit}")" = "$SWIFTFORMAT_REVISION"
+          done
+          git -C "$scratch" config remote.origin.url "$SWIFTFORMAT_URL"
+          test "$(git -C "$cache" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
+          test "$(git -C "$scratch" config --get remote.origin.url)" = "$SWIFTFORMAT_URL"
+          # If the resolver refreshes the pinned repository, serve it locally.
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL"
+          git config --global --add "url.file://$mirror.insteadOf" "$SWIFTFORMAT_URL.git"
+          git -C "$scratch" ls-remote --exit-code origin "$tag"
+          git -C "$cache" count-objects -vH
+          echo "SwiftFormat seeded in both SwiftPM repository locations"
       - name: Resolve BuildTools dependencies with diagnostics
         shell: bash
         timeout-minutes: 20
