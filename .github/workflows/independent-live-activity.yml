@@ -317,6 +317,8 @@ jobs:
         run: Tools/BootSimulator.sh iOS "iPhone 17" 27.0
       - name: Run bundle exec fastlane test
         timeout-minutes: 75
+        env:
+          FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT: "120"
         run: bundle exec fastlane test
       - name: Measure coverage with upstream tools
         run: |
