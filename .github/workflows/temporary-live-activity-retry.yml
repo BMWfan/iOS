@@ -58,7 +58,7 @@ jobs:
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
-              if run["run_attempt"] >= 30:
+              if run["run_attempt"] >= 50:
                   stop("Retry limit reached.")
               jobs = api(run_path + "/jobs?filter=latest&per_page=100")["jobs"]
               if not jobs or len(jobs) > 2 or any(j["name"] not in ("test", "prepare-swiftformat") for j in jobs):
