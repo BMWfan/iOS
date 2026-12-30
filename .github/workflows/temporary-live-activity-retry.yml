@@ -20,8 +20,8 @@ jobs:
       github.repository == 'BMWfan/iOS' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.id == 52438538848 &&
-         github.event.workflow_run.head_sha == 'fa3c016e38241db78383a36f7b2a3f2205104fd5' &&
+        (github.event.workflow_run.id == 52777914031 &&
+         github.event.workflow_run.head_sha == 'c1c3fa9c70bc0d9a21ec31b2d36b22c2f316edba' &&
          (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -35,9 +35,9 @@ jobs:
           python3 - <<'PY'
           import datetime as dt
           import json, math, os, re, time, urllib.request
-          deadline = dt.datetime.fromisoformat("2026-12-29T09:40:57+00:00")
+          deadline = dt.datetime.fromisoformat("2026-12-31T18:30:00+00:00")
           root = "https://api.github.com/repos/BMWfan/iOS"
-          run_path = "/actions/runs/52438538848"
+          run_path = "/actions/runs/52777914031"
           def now():
               return dt.datetime.now(dt.timezone.utc)
           def stop(message):
@@ -54,7 +54,7 @@ jobs:
               if now() >= deadline:
                   stop("Retry window closed.")
               run = api(run_path)
-              if run["head_sha"] != "fa3c016e38241db78383a36f7b2a3f2205104fd5":
+              if run["head_sha"] != "c1c3fa9c70bc0d9a21ec31b2d36b22c2f316edba":
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
@@ -74,7 +74,7 @@ jobs:
                   stop("No failed completed macOS test job.")
               steps = job.get("steps") or []
               preparation_started = any(s.get("started_at") for s in steps if s.get("name") != "Set up job" and s.get("conclusion") != "skipped")
-              test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run bundle exec fastlane test", "Measure coverage with upstream tools") and s.get("conclusion") != "skipped")
+              test_started = any(s.get("started_at") for s in steps if s.get("name") in ("Run original unit-test scheme directly with xcodebuild", "Measure coverage with upstream tools") and s.get("conclusion") != "skipped")
               if test_started or any(s.get("conclusion") == "failure" for s in steps):
                   stop("Test execution or a step failure observed; no retry")
               url = job.get("check_run_url", "")
@@ -90,9 +90,9 @@ jobs:
                   stop("No confirmed infrastructure error; no retry")
               # Retain the successful, pinned prepared repository from this run. Never rerun Linux preparation.
               artifacts = api(run_path + "/artifacts?per_page=100")["artifacts"]
-              expected = [a for a in artifacts if a.get("id") == 18109303189 and
+              expected = [a for a in artifacts if a.get("id") == 18252282787 and
                           a.get("name") == "swiftformat-repository-402367fbe91d6a453bc608bfc0d93b14a301a519" and
-                          a.get("digest") == "sha256:4fe4d18e8c265b0350a4f59dc30762b3f8563ded118e968f1f21b1df1179aa25" and
+                          a.get("digest") == "sha256:e0293ff61ff445b7f70f5a9b8979143c8b100770752a033d6a9aaa0aad002c1e" and
                           a.get("expired") is False]
               if len(expected) != 1:
                   stop("Verified SwiftFormat artifact unavailable")
