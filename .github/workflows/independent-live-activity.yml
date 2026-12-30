@@ -117,9 +117,6 @@ jobs:
     timeout-minutes: 180
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
-      BUNDLE_PATH: vendor/bundle
-      BUNDLE_FROZEN: "true"
-      FASTLANE_SKIP_UPDATE_CHECK: "true"
       HOMEBREW_NO_INSTALL_CLEANUP: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -190,39 +187,12 @@ jobs:
             xcrun simctl runtime delete "$id" || echo "::warning::Could not delete simulator runtime $id"
           done
           xcrun simctl runtime list
-      - name: Compute gem cache key
-        id: keys
-        shell: bash
-        env:
-          GEMS_HASH: ${{ hashFiles('.ruby-version', 'Gemfile.lock') }}
-        run: |
-          {
-            echo "gems=$RUNNER_OS-gems-$ImageVersion-$DEVELOPER_DIR-$GEMS_HASH"
-          } >> "$GITHUB_OUTPUT"
+      # The Xcode project uses Ruby's standard library for SPM acknowledgments.
+      # Keep the pinned Ruby version, but Fastlane and its gems are not needed.
       - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
         timeout-minutes: 5
         with:
           ruby-version: .ruby-version
-      - name: Restore exact gem cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        id: cache_gems
-        with:
-          path: vendor/bundle
-          key: ${{ steps.keys.outputs.gems }}
-      - name: Install pinned Ruby dependencies
-        shell: bash
-        timeout-minutes: 30
-        run: |
-          bundle check || bundle install --jobs 4 --retry 3
-          bundle check
-      - name: Save gems immediately after installation
-        if: steps.cache_gems.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        timeout-minutes: 5
-        continue-on-error: true
-        with:
-          path: vendor/bundle
-          key: ${{ steps.keys.outputs.gems }}
       - name: Resolve BuildTools dependencies with diagnostics
         shell: bash
         timeout-minutes: 20
@@ -311,15 +281,117 @@ jobs:
               if proc.poll() != 0:
                   terminate_group()
           PY
-      - name: Boot simulators
+      # Match fastlane/lanes/testing.rb, but avoid scan's blocking -showBuildSettings
+      # preflight. Let Xcode boot the simulator when it needs it: background boot
+      # before compilation may have contributed to the preceding runner's slowdown.
+      - name: Run original unit-test scheme directly with xcodebuild
         shell: bash
-        timeout-minutes: 5
-        run: Tools/BootSimulator.sh iOS "iPhone 17" 27.0
-      - name: Run bundle exec fastlane test
-        timeout-minutes: 75
-        env:
-          FASTLANE_XCODEBUILD_SETTINGS_TIMEOUT: "120"
-        run: bundle exec fastlane test
+        timeout-minutes: 105
+        run: |
+          Tools/EnsureSimulatorRuntime.sh iOS || echo "::warning::Runtime recovery failed; checking the exact required simulator next"
+          mkdir -p fastlane/test_output
+          python3 -u - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import signal
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          model = "iPhone 17"
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-0"
+          devices = json.loads(subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "--json"],
+              text=True, timeout=60))["devices"]
+          matching = [d for d in devices.get(runtime, [])
+                      if d["name"] == model and d.get("isAvailable", True)]
+          if matching:
+              if len(matching) > 1:
+                  print("Multiple matching devices; preferring an already booted one", flush=True)
+              matching.sort(key=lambda d: (d.get("state") != "Booted", d["udid"]))
+              udid = matching[0]["udid"]
+          else:
+              runtimes = json.loads(subprocess.check_output(
+                  ["xcrun", "simctl", "list", "runtimes", "available", "--json"],
+                  text=True, timeout=60))["runtimes"]
+              if not any(r["identifier"] == runtime and r.get("isAvailable", True)
+                         for r in runtimes):
+                  raise SystemExit("Required iOS 27.0 simulator runtime is unavailable")
+              udid = subprocess.check_output(
+                  ["xcrun", "simctl", "create", model,
+                   "com.apple.CoreSimulator.SimDeviceType.iPhone-17", runtime],
+                  text=True, timeout=120).strip()
+          if not re.fullmatch(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}", udid):
+              raise SystemExit("Invalid simulator UDID")
+          result = Path("fastlane/test_output/Tests-Unit.xcresult")
+          if result.exists():
+              raise SystemExit("Refusing to overwrite an existing test result")
+          cmd = ["xcodebuild", "-project", "HomeAssistant.xcodeproj",
+                 "-scheme", "Tests-Unit", "-configuration", "Debug",
+                 "-destination", f"platform=iOS Simulator,id={udid}",
+                 "-resultBundlePath", str(result.absolute()),
+                 "-enableCodeCoverage", "YES",
+                 "-disableAutomaticPackageResolution", "-skipPackageUpdates",
+                 "-parallel-testing-enabled", "NO",
+                 "-retry-tests-on-failure", "-test-iterations", "3",
+                 "-test-timeouts-enabled", "YES",
+                 "-default-test-execution-time-allowance", "600",
+                 "COMPILER_INDEX_STORE_ENABLE=NO", "ARCHS=arm64",
+                 "DISABLE_SWIFTLINT=1", "test"]
+          print("Starting direct Xcode unit tests:", " ".join(cmd), flush=True)
+          proc = subprocess.Popen(cmd, start_new_session=True)
+          end = time.monotonic() + 100 * 60
+
+          def terminate_group():
+              try:
+                  os.killpg(proc.pid, signal.SIGTERM)
+              except ProcessLookupError:
+                  return
+              try:
+                  proc.wait(timeout=10)
+              except subprocess.TimeoutExpired:
+                  pass
+              try:
+                  os.killpg(proc.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              proc.wait(timeout=10)
+
+          def interrupted(signum, frame):
+              raise SystemExit(128 + signum)
+
+          signal.signal(signal.SIGTERM, interrupted)
+          signal.signal(signal.SIGINT, interrupted)
+          try:
+              while True:
+                  remaining = end - time.monotonic()
+                  if remaining <= 0:
+                      print("::error::Direct Xcode unit-test command exceeded 100 minutes", flush=True)
+                      sys.exit(124)
+                  try:
+                      rc = proc.wait(timeout=min(60, remaining))
+                      print(f"Direct Xcode unit-test command exited with {rc}", flush=True)
+                      sys.exit(rc if rc >= 0 else 128 - rc)
+                  except subprocess.TimeoutExpired:
+                      print(datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            "Direct Xcode unit-test command is still running", flush=True)
+                      try:
+                          ps = subprocess.run(
+                              ["ps", "-axo", "pid,ppid,%cpu,%mem,etime,comm"],
+                              text=True, capture_output=True, timeout=15, check=True)
+                          lines = [line for line in ps.stdout.splitlines()
+                                   if re.search(r"xcodebuild|xcbuild|swift|clang|xctest|CoreSimulator|Simulator", line, re.I)]
+                          for line in lines[:50]:
+                              print(line, flush=True)
+                      except (OSError, subprocess.SubprocessError) as exc:
+                          print(f"Process sample unavailable: {exc}", flush=True)
+          finally:
+              if proc.poll() != 0:
+                  terminate_group()
+          PY
       - name: Measure coverage with upstream tools
         run: |
           python3 Tools/xccov_to_lcov.py fastlane/test_output/Tests-Unit.xcresult --lcov fastlane/test_output/coverage.lcov --summary "$GITHUB_STEP_SUMMARY"
