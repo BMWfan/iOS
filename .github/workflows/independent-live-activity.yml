@@ -128,7 +128,7 @@ jobs:
           test -d "$DEVELOPER_DIR"
           xcodebuild -version
           xcrun simctl list devices available
-          git diff --exit-code fecd6dab0bdfb453006c31f1700ffbe6a150d386 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj BuildTools Gemfile Gemfile.lock .ruby-version Package.resolved
+          git diff --exit-code 9d28223fe9a1f4f766e2324ceaf0a4cedc2d42d4 HEAD -- Sources Tests Tools fastlane HomeAssistant.xcodeproj BuildTools Gemfile Gemfile.lock .ruby-version Package.resolved
       - name: Download prepared SwiftFormat repository
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         timeout-minutes: 12
@@ -189,7 +189,7 @@ jobs:
           xcrun simctl runtime list
       # The Xcode project uses Ruby's standard library for SPM acknowledgments.
       # Keep the pinned Ruby version, but Fastlane and its gems are not needed.
-      - uses: ruby/setup-ruby@b3aaceaef7e0ee231b499e7b5f49c03fc1d32199
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b
         timeout-minutes: 5
         with:
           ruby-version: .ruby-version
@@ -281,9 +281,13 @@ jobs:
               if proc.poll() != 0:
                   terminate_group()
           PY
-      # Match fastlane/lanes/testing.rb, but avoid scan's blocking -showBuildSettings
-      # preflight. Let Xcode boot the simulator when it needs it: background boot
-      # before compilation may have contributed to the preceding runner's slowdown.
+      # As upstream CI does: the iOS 27.0 simulator kept every core busy on the 20261216
+      # runner image, so boot 27.2 and let the script stop the services that spin on it.
+      - name: Boot simulator
+        shell: bash
+        timeout-minutes: 5
+        run: Tools/BootSimulator.sh iOS "iPhone 17" 27.2
+      # Match fastlane/lanes/testing.rb, but avoid scan's blocking -showBuildSettings preflight.
       - name: Run Live Activity unit tests directly with xcodebuild
         shell: bash
         timeout-minutes: 105
@@ -302,7 +306,7 @@ jobs:
           from pathlib import Path
 
           model = "iPhone 17"
-          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-0"
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
           devices = json.loads(subprocess.check_output(
               ["xcrun", "simctl", "list", "devices", "available", "--json"],
               text=True, timeout=60))["devices"]
@@ -319,7 +323,7 @@ jobs:
                   text=True, timeout=60))["runtimes"]
               if not any(r["identifier"] == runtime and r.get("isAvailable", True)
                          for r in runtimes):
-                  raise SystemExit("Required iOS 27.0 simulator runtime is unavailable")
+                  raise SystemExit("Required iOS 27.2 simulator runtime is unavailable")
               udid = subprocess.check_output(
                   ["xcrun", "simctl", "create", model,
                    "com.apple.CoreSimulator.SimDeviceType.iPhone-17", runtime],
@@ -329,16 +333,25 @@ jobs:
           result = Path("fastlane/test_output/Tests-Unit.xcresult")
           if result.exists():
               raise SystemExit("Refusing to overwrite an existing test result")
-          # Only the suites this change touches. The full scheme stalled the hosted
-          # runner in unrelated WebView tests before reaching any of these.
+          # The Live Activity suites only. Snapshot failures leave their render in the artifact.
+          os.environ["TEST_RUNNER_SNAPSHOT_ARTIFACTS"] = str(Path("fastlane/test_output/snapshots").absolute())
           suites = ["Tests-Shared/HandlerStartOrUpdateLiveActivityTests",
                     "Tests-Shared/LiveActivityRegistryTokenTargetingTests",
-                    "Tests-Shared/LiveActivityRegistryChronometerAnchorTests",
                     "Tests-Shared/LiveActivityRegistryUpdateTests",
                     "Tests-Shared/LiveActivityRegistryTokenReachabilityTests",
                     "Tests-Shared/LiveActivityActionContractTests",
+                    "Tests-Shared/HALiveActivityAttributesCodingTests",
+                    "Tests-Shared/LiveActivityLocalPushResultTests",
+                    "Tests-Shared/LiveActivityPendingEndTests",
+                    "Tests-Shared/LiveActivityPendingStartTests",
+                    "Tests-Shared/LiveActivityPushToStartTokenSyncTests",
+                    "Tests-Shared/LiveActivityRegistryLifecycleTests",
+                    "Tests-Shared/LocalPushManagerLiveActivityConfirmTests",
+                    "Tests-Shared/NotificationsCommandManagerLiveActivityTests",
                     "Tests-App/HALiveActivityActionIntentTests",
-                    "Tests-App/HALiveActivitySnapshotTests"]
+                    "Tests-App/HALiveActivitySnapshotTests",
+                    "Tests-App/HADynamicIslandSnapshotTests",
+                    "Tests-App/LiveActivityRegistryActivityKitTests"]
           cmd = ["xcodebuild", "-project", "HomeAssistant.xcodeproj",
                  "-scheme", "Tests-Unit", "-configuration", "Debug",
                  *[f"-only-testing:{suite}" for suite in suites],
@@ -404,11 +417,12 @@ jobs:
                   terminate_group()
           PY
       - name: Measure coverage with upstream tools
+        if: ${{ !cancelled() }}
         run: |
           python3 Tools/xccov_to_lcov.py fastlane/test_output/Tests-Unit.xcresult --lcov fastlane/test_output/coverage.lcov --summary "$GITHUB_STEP_SUMMARY"
-          python3 Tools/diff_coverage.py fastlane/test_output/coverage.lcov --base f160c758cce93fa87531b91cfa7e65fd8a524032 --threshold 90 --summary "$GITHUB_STEP_SUMMARY"
+          python3 Tools/diff_coverage.py fastlane/test_output/coverage.lcov --base b30aabed7dac9abba252ac6d769859ce4352afc9 --threshold 95 --summary "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: qualification-coverage
-          path: fastlane/test_output/coverage.lcov
+          path: fastlane/test_output
