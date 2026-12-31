@@ -284,7 +284,7 @@ jobs:
       # Match fastlane/lanes/testing.rb, but avoid scan's blocking -showBuildSettings
       # preflight. Let Xcode boot the simulator when it needs it: background boot
       # before compilation may have contributed to the preceding runner's slowdown.
-      - name: Run original unit-test scheme directly with xcodebuild
+      - name: Run Live Activity unit tests directly with xcodebuild
         shell: bash
         timeout-minutes: 105
         run: |
@@ -329,8 +329,19 @@ jobs:
           result = Path("fastlane/test_output/Tests-Unit.xcresult")
           if result.exists():
               raise SystemExit("Refusing to overwrite an existing test result")
+          # Only the suites this change touches. The full scheme stalled the hosted
+          # runner in unrelated WebView tests before reaching any of these.
+          suites = ["Tests-Shared/HandlerStartOrUpdateLiveActivityTests",
+                    "Tests-Shared/LiveActivityRegistryTokenTargetingTests",
+                    "Tests-Shared/LiveActivityRegistryChronometerAnchorTests",
+                    "Tests-Shared/LiveActivityRegistryUpdateTests",
+                    "Tests-Shared/LiveActivityRegistryTokenReachabilityTests",
+                    "Tests-Shared/LiveActivityActionContractTests",
+                    "Tests-App/HALiveActivityActionIntentTests",
+                    "Tests-App/HALiveActivitySnapshotTests"]
           cmd = ["xcodebuild", "-project", "HomeAssistant.xcodeproj",
                  "-scheme", "Tests-Unit", "-configuration", "Debug",
+                 *[f"-only-testing:{suite}" for suite in suites],
                  "-destination", f"platform=iOS Simulator,id={udid}",
                  "-resultBundlePath", str(result.absolute()),
                  "-enableCodeCoverage", "YES",
