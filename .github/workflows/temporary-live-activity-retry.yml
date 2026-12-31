@@ -20,8 +20,8 @@ jobs:
       github.repository == 'BMWfan/iOS' &&
       github.ref == 'refs/heads/main' &&
       (github.event_name != 'workflow_run' ||
-        (github.event.workflow_run.id == 52945869924 &&
-         github.event.workflow_run.head_sha == 'f8dbb0998310ae6b21e91237572839e57fa39f8c' &&
+        (github.event.workflow_run.id == 52961455636 &&
+         github.event.workflow_run.head_sha == '345fdba4fd37483509d1353979fff4ff93d69b14' &&
          (github.event.workflow_run.conclusion == 'cancelled' || github.event.workflow_run.conclusion == 'failure')))
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -35,9 +35,9 @@ jobs:
           python3 - <<'PY'
           import datetime as dt
           import json, math, os, re, time, urllib.request
-          deadline = dt.datetime.fromisoformat("2027-01-01T10:30:00+00:00")
+          deadline = dt.datetime.fromisoformat("2027-01-01T12:30:00+00:00")
           root = "https://api.github.com/repos/BMWfan/iOS"
-          run_path = "/actions/runs/52945869924"
+          run_path = "/actions/runs/52961455636"
           def now():
               return dt.datetime.now(dt.timezone.utc)
           def stop(message):
@@ -54,7 +54,7 @@ jobs:
               if now() >= deadline:
                   stop("Retry window closed.")
               run = api(run_path)
-              if run["head_sha"] != "f8dbb0998310ae6b21e91237572839e57fa39f8c":
+              if run["head_sha"] != "345fdba4fd37483509d1353979fff4ff93d69b14":
                   raise SystemExit("Unexpected revision")
               if run["status"] != "completed" or run["conclusion"] not in ("failure", "cancelled"):
                   stop("No failed completed run.")
@@ -90,9 +90,9 @@ jobs:
                   stop("No confirmed infrastructure error; no retry")
               # Retain the successful, pinned prepared repository from this run. Never rerun Linux preparation.
               artifacts = api(run_path + "/artifacts?per_page=100")["artifacts"]
-              expected = [a for a in artifacts if a.get("id") == 18321916870 and
+              expected = [a for a in artifacts if a.get("id") == 18328017501 and
                           a.get("name") == "swiftformat-repository-402367fbe91d6a453bc608bfc0d93b14a301a519" and
-                          a.get("digest") == "sha256:30b8a3242e02313aed8ac7b6d576ef742ff39e70be13c2d6f7e6883d8f100af8" and
+                          a.get("digest") == "sha256:66965de12fbc38ffa3dbec2df7724688729d58001cca39aebe107fa14ee81023" and
                           a.get("expired") is False]
               if len(expected) != 1:
                   stop("Verified SwiftFormat artifact unavailable")
