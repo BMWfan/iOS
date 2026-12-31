@@ -3162,6 +3162,14 @@ public enum L10n {
       /// Frequent Updates
       public static var title: String { return L10n.tr("Localizable", "live_activity.frequent_updates.title") }
     }
+    public enum PerformAction {
+      /// Action ID
+      public static var actionId: String { return L10n.tr("Localizable", "live_activity.perform_action.action_id") }
+      /// Live Activity ID
+      public static var activityId: String { return L10n.tr("Localizable", "live_activity.perform_action.activity_id") }
+      /// Perform Live Activity Action
+      public static var title: String { return L10n.tr("Localizable", "live_activity.perform_action.title") }
+    }
     public enum Sample {
       public enum Alarm {
         /// Short 60-second countdown, no progress bar. Red communicates urgency — watch the timer count down in real time.
